@@ -1500,7 +1500,8 @@ class TestSaveOutputsManifest:
         run.save_outputs(epoch=1, step=500, rgb=dict(pred=arr))
 
         m = _read_json(run.dir / "outputs" / "epoch_1_step_500" / "manifest.json")
-        assert m["version"] == 1
+        assert m["contract"] == {"kind": "euler_train_outputs", "version": "1.0"}
+        assert "version" not in m
         assert m["epoch"] == 1
         assert m["step"] == 500
         assert "rgb" in m["output_types"]
@@ -1951,7 +1952,7 @@ class TestStreaming:
 
         snapshot_event = consumer.events[5]
         snapshot = snapshot_event["snapshot"]
-        assert snapshot["version"] == 1
+        assert snapshot["contract"] == {"kind": "euler_train_outputs", "version": "1.0"}
         assert snapshot["epoch"] == 0
         assert snapshot["step"] == 1
         assert set(snapshot["output_types"]) == {"rgb", "depth"}

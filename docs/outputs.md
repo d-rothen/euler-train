@@ -132,7 +132,7 @@ Every non-empty snapshot receives a `manifest.json`:
 
 ```json
 {
-  "version": 1,
+  "contract": {"kind": "euler_train_outputs", "version": "1.0"},
   "epoch": 1,
   "step": 500,
   "metadata": {

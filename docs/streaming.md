@@ -45,6 +45,16 @@ The first forced flush performs this sequence:
 The init, checkpoint, output snapshot and finish events force a flush. Metric
 events flush when the batch or time threshold is reached.
 
+Every event has an `eventId` unique to the run handle that emitted it, such as
+`train:1:500:0@3f9a1c02`: what the event is, a counter, and a random suffix
+of the handle. The ingest drops an id it has already seen, so a resumed run
+(whose counters start at 0 again) must not repeat the ids of the process
+before it. Its `init` and `finish` events reach euler-view. An event sent again
+after a failed request keeps its id.
+
+The `output_snapshot` event carries the snapshot's manifest contract
+(`{"kind": "euler_train_outputs", "version": "1.0"}`), as `manifest.json` does.
+
 ### Capabilities
 
 The session response may list `capabilities`. Validation-set events

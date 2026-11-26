@@ -4,11 +4,15 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
 from importlib.metadata import version as _distribution_version
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
+
+import euler_connector as _euler_connector
 
 from . import _dataset_contract  # noqa: F401
 from .naming import NamingError
-from .run import Run
+from .run import RESERVED_RECORD_KEYS, Run
+from .inactive import InactiveRun
+from .lineage import ALL_RANKS_ENV, all_ranks
 from .architecture import export_architecture
 from .outputs_from_batch import (
     SAMPLE_ID_UNSAFE_PATTERN,
@@ -30,9 +34,11 @@ from .stream import (
 __all__ = [
     "EulerViewStreamConfig",
     "EulerViewStreamConsumer",
+    "InactiveRun",
     "NamingError",
     "OutputStream",
     "OutputStreamConsumer",
+    "RESERVED_RECORD_KEYS",
     "SAMPLE_ID_UNSAFE_PATTERN",
     "StreamContext",
     "build_save_kwargs",
@@ -70,8 +76,18 @@ def init(
     pipeline: dict[str, Any] | None = None,
     modality_roles: dict[str, Any] | None = None,
     strict_naming: bool = False,
-) -> Run:
+) -> Union[Run, InactiveRun]:
     """Create a new run — or resume an existing one — and return the handle.
+
+    In a multi-process job only the **global rank 0** creates and writes the
+    run. The rank is euler-connector's (``RANK``, ``OMPI_COMM_WORLD_RANK``,
+    ``PMI_RANK``, then ``SLURM_PROCID``, else 0). Every other rank gets an
+    :class:`InactiveRun`: it takes the same calls, checks their arguments
+    and writes nothing, so one script serves every rank. Workers started by
+    ``torch.multiprocessing.spawn`` set no rank variable and must set
+    ``RANK`` before calling ``init``. ``EULER_TRAIN_ALL_RANKS=1`` makes every
+    rank create its own run (each records its ``rank`` in ``meta.json``'s
+    ``launch``).
 
     Parameters
     ----------
@@ -96,7 +112,11 @@ def init(
         an ``argparse.Namespace``, or a dataclass instance.
     meta:
         Extra user-defined fields merged into ``meta.json``
-        (e.g. ``{"description": "baseline", "tags": ["v2"]}``).
+        (e.g. ``{"description": "baseline", "tags": ["v2"]}``). It cannot
+        set ``contract``, ``producer``, ``launch`` or ``experiment``: inside
+        an euler-view launch euler-train records the launch
+        (``EULER_LAUNCH_ID``, the process's attempt and rank) and its
+        experiment (``EULER_EXPERIMENT_ID``) itself.
     output_formats:
         Override auto-inferred save formats.  Keys can be an output type
         (``"depth"``), a slot / aux name (``"transmission"``), or a
@@ -180,6 +200,9 @@ def init(
         warning (for CI and smoke runs). Needs a training naming 2.0
         declaration and euler-metric-naming 0.4 or newer.
     """
+    rank = _euler_connector.connect().identity.rank
+    if rank != 0 and not all_ranks():
+        return InactiveRun(rank=rank, config=config, run_name=run_name, mode=mode)
     return Run(
         dir=dir, config=config, meta=meta,
         output_formats=output_formats,

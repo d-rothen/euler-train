@@ -114,6 +114,9 @@ re-raising or forwarding the event.
 | **Checkpoint bookkeeping** | Save checkpoints directly or register files written by another framework; paths, best-checkpoint state and how it was selected land in `meta.json`. |
 | **Comparable validation** | With euler-metric-naming's training naming 2.0, every logged key is defined (direction, unit) and checked; validation sets record in-training validation as evaluations a viewer can judge against the final evaluation. See [API](docs/api.md#training-naming-20) and the [cross-repo plan](https://github.com/d-rothen/euler-metric-naming/blob/main/docs/training-alignment-plan.md). |
 | **Resume and evaluation** | Reopen a run by ID or path, preserve its history, and attach named evaluation records and per-mode lifecycle state. |
+| **Lineage on disk** | Every `meta.json` declares its format (`euler_train_run` 1.0) and, inside an euler-view launch, the launch, attempt and experiment that created it, so dataset → launch → run links survive without a database. See [Lineage](docs/run-format.md#lineage). |
+| **Safe to read while running** | Every JSON file is replaced atomically, so a reader never sees half of `meta.json`. |
+| **Multi-process aware** | Under torchrun, srun or MPI only the global rank 0 writes the run; the other ranks get a handle that accepts every call and writes nothing. See [Several processes](docs/api.md#several-processes). |
 | **Optional live view** | Best-effort event consumers can mirror a run to Euler View without weakening the on-disk source of truth. |
 
 ## On disk
@@ -161,6 +164,14 @@ run.save_outputs_from_batch(
     depth={"pred": depth_prediction},
 )
 ```
+
+## Suite capability report
+
+euler-train registers an `euler.capabilities` entry point (`euler-train`) that
+describes what it writes: a `run_format_report` 1.0 with the run and outputs
+manifest contracts, the record modes, the stream event types and the
+validation-set schema. `euler-suite report` from euler-dataset-contract
+collects it.
 
 ## Optional streaming
 

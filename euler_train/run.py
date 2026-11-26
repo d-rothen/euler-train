@@ -16,7 +16,16 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import euler_connector
+
 from .serialization import append_jsonl, normalize_config, read_json, write_json
+from .lineage import (
+    experiment_block,
+    launch_block,
+    outputs_contract,
+    producer,
+    run_contract,
+)
 from .outputs import save_output_tree
 from .slurm import get_slurm_info
 from .git_info import get_code_ref
@@ -33,13 +42,34 @@ _DATASET_META_NAMESPACES = ("euler_loading", "euler_train")
 _VALIDATION_SET_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VALIDATION_SET_KIND = "euler.validation_set"
 _SELECTION_DIRECTIONS = ("lower", "higher")
+#: ``log(mode=...)`` and the file each mode's records go to.
+LOG_FILES = {"train": "train.jsonl", "val": "val.jsonl"}
+#: GPU statistics ``log()`` adds (under ``sys.train.`` with a naming declaration).
+GPU_STAT_KEYS = ("gpu_util_pct", "gpu_mem_util_pct", "gpu_mem_used_gb", "gpu_mem_total_gb")
+#: Keys euler-train writes into every record itself; a metric must not use them.
+RESERVED_RECORD_KEYS = (
+    "step",
+    "epoch",
+    "wall_time",
+    "elapsed_sec",
+    *GPU_STAT_KEYS,
+    *(f"sys.train.{key}" for key in GPU_STAT_KEYS),
+)
+#: ``meta.json`` fields euler-train owns; ``meta=`` cannot set them.
+_LINEAGE_FIELDS = ("contract", "producer", "launch", "experiment")
+_RUN_ID_ATTEMPTS = 100
 
 
 class Run:
     """A single experiment run backed by a directory on disk.
 
-    Typically created via :func:`euler_train.init` rather than directly.
+    Typically created via :func:`euler_train.init` rather than directly:
+    ``init`` creates a run on the global rank 0 only, ``Run(...)`` always
+    creates one.
     """
+
+    #: Whether this handle writes a run (see :class:`~euler_train.InactiveRun`).
+    active = True
 
     def __init__(
         self,
@@ -86,21 +116,34 @@ class Run:
                 run_id = existing_meta.get("run_id", candidate.name)
                 dir = candidate.parent.parent
 
+        normalized_mode = _normalize_mode(mode)
+        if meta:
+            managed = sorted(set(meta) & set(_LINEAGE_FIELDS))
+            if managed:
+                raise ValueError(
+                    f"meta= cannot set {managed}: euler-train writes them "
+                    "(the run format and the launch that created the run)"
+                )
         self.project_dir: Path = Path(dir) if dir is not None else _infer_dir()
         resuming = run_id is not None
         if strict_naming and not resuming:
             # Before anything touches the disk, like the dataset checks above.
             require_strict(metric_naming)
         self._resuming = resuming
-        self.run_id: str = run_id if resuming else _generate_run_id()
-        self.dir = self.project_dir / "runs" / self.run_id
-
-        if resuming and not self.dir.exists():
-            raise FileNotFoundError(
-                f"Cannot resume run {self.run_id!r}: "
-                f"directory {self.dir} does not exist"
-            )
-        self.dir.mkdir(parents=True, exist_ok=True)
+        # The process's euler-connector: the launch, this process's rank and attempt.
+        self._connector = euler_connector.connect()
+        #: Global rank of this process (only rank 0 writes a run, see ``init``).
+        self.rank: int = self._connector.identity.rank
+        if resuming:
+            self.run_id = run_id
+            self.dir = self.project_dir / "runs" / self.run_id
+            if not self.dir.is_dir():
+                raise FileNotFoundError(
+                    f"Cannot resume run {self.run_id!r}: "
+                    f"directory {self.dir} does not exist"
+                )
+        else:
+            self.run_id, self.dir = _create_run_dir(self.project_dir / "runs")
 
         self.checkpoint_dir: Path | None = None
         self._output_formats: dict[str, str] = output_formats or {}
@@ -111,10 +154,14 @@ class Run:
         self._gpu_available: bool | None = None  # None = not yet probed
         self._gpu_stats_every: int = gpu_stats_every
         self.run_name: str | None = run_name
-        self.mode: str | None = _normalize_mode(mode)
+        self.mode: str | None = normalized_mode
         self._pending_updated_at: dict[str, dict[str, Any]] = {}
         self._stream: OutputStream | None = coerce_output_stream(stream)
         self._stream_event_counters: dict[str, int] = {}
+        # Stream event ids are unique per run handle: a resumed run counts from
+        # 0 again, and the ingest drops an id it has seen as a duplicate.
+        self._stream_scope = secrets.token_hex(4)
+        self._launch: dict[str, Any] | None = launch_block(self._connector)
         # euler-view progress of training (epoch e of E, steps within it), started
         # by the first training record; euler-connector carries it.
         self._progress: euler_progress.Progress | None = None
@@ -160,9 +207,14 @@ class Run:
         # ── meta ──────────────────────────────────────────────────
         if resuming:
             meta_path = self.dir / "meta.json"
-            self._meta: dict[str, Any] = (
-                read_json(meta_path) if meta_path.exists() else {}
-            )
+            previous = read_json(meta_path) if meta_path.exists() else {}
+            # The launch and experiment that created the run stay; the format
+            # and the producer are this writer's.
+            self._meta: dict[str, Any] = {
+                "contract": run_contract(),
+                "producer": producer(),
+                **{k: v for k, v in previous.items() if k not in ("contract", "producer")},
+            }
             self._meta.update(
                 status="running",
                 pid=os.getpid(),
@@ -172,6 +224,8 @@ class Run:
             self._clear_terminal_fields(self._meta, status="running")
         else:
             self._meta: dict[str, Any] = {
+                "contract": run_contract(),
+                "producer": producer(),
                 "run_id": self.run_id,
                 "run_name": self.run_name,
                 "status": "running",
@@ -185,6 +239,11 @@ class Run:
                 "command": sys.argv,
                 "slurm": get_slurm_info(),
             }
+            if self._launch is not None:
+                self._meta["launch"] = {**self._launch, "rank": self.rank}
+            experiment = experiment_block()
+            if experiment is not None:
+                self._meta["experiment"] = experiment
         if meta:
             self._meta.update(meta)
 
@@ -334,12 +393,20 @@ class Run:
         epoch: int,
         mode: str = "train",
     ) -> None:
-        """Append one record to ``train.jsonl`` or ``val.jsonl``.
+        """Append one record to ``train.jsonl`` (``mode="train"``) or ``val.jsonl`` (``mode="val"``).
 
         *metrics* is an arbitrary dict of scalar values (losses, learning
         rate, gradient norm, evaluation scores, …).  ``step``, ``epoch``,
         and ``wall_time`` are prepended automatically; ``elapsed_sec`` is
-        added for training records.
+        added for training records, GPU statistics every
+        ``gpu_stats_every`` steps.
+
+        Another *mode* raises ``ValueError`` (passes of a validation set go
+        to :meth:`log_validation`; ``init(mode=...)`` labels a process). So
+        does a metric named like a key euler-train writes itself
+        (:data:`RESERVED_RECORD_KEYS`: ``step``, ``epoch``, ``wall_time``,
+        ``elapsed_sec`` and the GPU statistics): it would overwrite, or be
+        overwritten by, that key.
 
         A run that declares training naming 2.0 is held to it: every key
         must decompose under a declared namespace and have a definition, and
@@ -348,6 +415,7 @@ class Run:
         raises with ``strict_naming=True``). Validation scores that an
         evaluator also computes belong in :meth:`log_validation`, never here.
         """
+        filename = check_log_call(metrics, mode)
         record: dict[str, Any] = {
             "step": step,
             "epoch": epoch,
@@ -359,19 +427,17 @@ class Run:
         if step % self._gpu_stats_every == 0:
             record.update(self._get_gpu_stats())
 
-        filename = "train.jsonl" if mode == "train" else "val.jsonl"
         self._naming_guard.check_record(filename, record, step)
         self._sync_naming_report()
         log_path = self.dir / filename
         append_jsonl(log_path, record)
         self._record_artifact_update(log_path)
         self._flush_meta()
-        split = "train" if mode == "train" else "val"
         self._emit_stream_event(
             {
                 "type": "metric",
-                "eventId": self._make_stream_event_id(split, epoch, step),
-                "split": split,
+                "eventId": self._make_stream_event_id(mode, epoch, step),
+                "split": mode,
                 "records": [copy.deepcopy(record)],
             },
         )
@@ -395,14 +461,7 @@ class Run:
 
         Returns the path of the set document.
         """
-        if not (isinstance(key, str) and _VALIDATION_SET_KEY_RE.match(key)):
-            raise ValueError("a validation set key must match [a-z0-9][a-z0-9_-]{0,63}")
-        if not isinstance(document, Mapping) or document.get("kind") != _VALIDATION_SET_KIND:
-            raise ValueError(f"a validation set document has kind {_VALIDATION_SET_KIND!r}")
-        if document.get("key", key) != key:
-            raise ValueError(
-                f"the document declares key {document.get('key')!r}, not {key!r}"
-            )
+        check_validation_set_declaration(key, document)
         normalized = _json_roundtrip(document)
         set_dir = self.dir / "validation" / key
         set_path = set_dir / "set.json"
@@ -573,12 +632,12 @@ class Run:
         try:
             util = pynvml.nvmlDeviceGetUtilizationRates(self._gpu_handle)
             mem = pynvml.nvmlDeviceGetMemoryInfo(self._gpu_handle)
-            raw = {
-                "gpu_util_pct": util.gpu,
-                "gpu_mem_util_pct": util.memory,
-                "gpu_mem_used_gb": round(mem.used / 1e9, 3),
-                "gpu_mem_total_gb": round(mem.total / 1e9, 3),
-            }
+            raw = dict(zip(GPU_STAT_KEYS, (
+                util.gpu,
+                util.memory,
+                round(mem.used / 1e9, 3),
+                round(mem.total / 1e9, 3),
+            )))
         except Exception:
             return {}
         if self._meta.get("metric_naming") is not None:
@@ -658,7 +717,7 @@ class Run:
                 manifest_types[output_type] = slot_manifest
         if manifest_types:
             manifest: dict[str, Any] = {
-                "version": 1,
+                "contract": outputs_contract(),
                 "epoch": epoch,
                 "step": step,
                 "output_types": manifest_types,
@@ -684,7 +743,7 @@ class Run:
                             step,
                         ),
                         "snapshot": {
-                            "version": 1,
+                            "contract": outputs_contract(),
                             "epoch": epoch,
                             "step": step,
                             "output_types": manifest_types,
@@ -882,10 +941,7 @@ class Run:
         or ``higher``, best taken from the metric's definition) and
         *validation_set* (the set's key when the metric is one of its names).
         """
-        if selection_direction is not None and selection_direction not in _SELECTION_DIRECTIONS:
-            raise ValueError("selection_direction must be 'lower' or 'higher'")
-        if selection_metric is not None and not isinstance(selection_metric, str):
-            raise TypeError("selection_metric must be a metric name")
+        check_checkpoint_selection(selection_metric, selection_direction)
         checkpoint_path = Path(path)
         checkpoints: list[dict[str, Any]] = self._meta.get("checkpoints", [])
 
@@ -1095,6 +1151,9 @@ class Run:
             "pid": os.getpid(),
             "command": sys.argv,
         }
+        if self._launch is not None:
+            # The launch of the process in this mode (a resume may be another launch).
+            self._modes_meta()[self.mode]["launch"] = {**self._launch, "rank": self.rank}
 
     def _finish_mode(self, *, status: str, end: float, duration: float) -> None:
         if self.mode is None:
@@ -1288,7 +1347,7 @@ class Run:
             if part is not None and str(part).strip()
         )
         tokens.append(str(counter))
-        return ":".join(tokens)
+        return f"{':'.join(tokens)}@{self._stream_scope}"
 
     def __repr__(self) -> str:
         return f"Run(id={self.run_id!r}, dir={str(self.dir)!r}, status={self._meta['status']!r})"
@@ -1361,6 +1420,65 @@ def _generate_run_id() -> str:
     ts = time.strftime("%Y-%m-%d_%H-%M-%S")
     suffix = secrets.token_hex(2)
     return f"{ts}_{suffix}"
+
+
+def _create_run_dir(runs_dir: Path) -> tuple[str, Path]:
+    """A new run id and its directory, created exclusively.
+
+    Two processes starting in the same second (SLURM array tasks) may draw
+    the same id; the one that loses the race draws again rather than
+    writing into the other's run.
+    """
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    for _ in range(_RUN_ID_ATTEMPTS):
+        run_id = _generate_run_id()
+        run_dir = runs_dir / run_id
+        try:
+            run_dir.mkdir()
+        except FileExistsError:
+            continue
+        return run_id, run_dir
+    raise RuntimeError(f"could not create a new run directory below {runs_dir}")
+
+
+def check_log_call(metrics: Any, mode: str) -> str:
+    """The file ``Run.log`` appends to; raises for a call it must refuse."""
+    filename = LOG_FILES.get(mode) if isinstance(mode, str) else None
+    if filename is None:
+        raise ValueError(
+            f"log(mode={mode!r}): mode is 'train' (train.jsonl) or 'val' (val.jsonl). "
+            "Passes of a validation set go to log_validation(); init(mode=...) "
+            "labels the process"
+        )
+    if not isinstance(metrics, Mapping):
+        raise TypeError(f"log() takes a mapping of metrics, not {type(metrics).__name__}")
+    reserved = sorted(key for key in metrics if key in RESERVED_RECORD_KEYS)
+    if reserved:
+        raise ValueError(
+            f"log(): {reserved} {'is a key' if len(reserved) == 1 else 'are keys'} "
+            "euler-train writes into every record itself (step, epoch, wall_time, "
+            "elapsed_sec, GPU statistics); pass step=/epoch= as arguments and "
+            "rename other metrics"
+        )
+    return filename
+
+
+def check_validation_set_declaration(key: Any, document: Any) -> None:
+    if not (isinstance(key, str) and _VALIDATION_SET_KEY_RE.match(key)):
+        raise ValueError("a validation set key must match [a-z0-9][a-z0-9_-]{0,63}")
+    if not isinstance(document, Mapping) or document.get("kind") != _VALIDATION_SET_KIND:
+        raise ValueError(f"a validation set document has kind {_VALIDATION_SET_KIND!r}")
+    if document.get("key", key) != key:
+        raise ValueError(
+            f"the document declares key {document.get('key')!r}, not {key!r}"
+        )
+
+
+def check_checkpoint_selection(selection_metric: Any, selection_direction: Any) -> None:
+    if selection_direction is not None and selection_direction not in _SELECTION_DIRECTIONS:
+        raise ValueError("selection_direction must be 'lower' or 'higher'")
+    if selection_metric is not None and not isinstance(selection_metric, str):
+        raise TypeError("selection_metric must be a metric name")
 
 
 def _isotime(ts: float) -> str:

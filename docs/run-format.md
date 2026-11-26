@@ -35,8 +35,26 @@ need to import euler-train to inspect a completed run.
 ```
 
 A run ID has the form `YYYY-MM-DD_HH-MM-SS_<hex>`, using the local clock and a
-random suffix. Code should use the `run_id` value from `meta.json`, not infer
-identity by parsing the directory name.
+random suffix. The directory is created exclusively: a process that draws an
+ID another process just took draws again. Code should use the `run_id` value
+from `meta.json`, not infer identity by parsing the directory name.
+
+Only the global rank 0 of a multi-process job creates a run (see
+[Ranks](#ranks)).
+
+## Writes
+
+Every JSON file of a run (`meta.json`, `config.json`, `code_ref.json`,
+`run_environment.json`, `validation/<key>/set.json`,
+`outputs/<snapshot>/manifest.json`) is replaced atomically: written to a
+temporary file in the same directory (`.<name>.<pid>.<hex>.tmp`), which then
+replaces the file (`os.replace`). A reader sees the previous document or the
+new one, never part of one, also on NFS, Lustre and GPFS. `meta.json` is
+replaced on every `log()`.
+
+JSONL files (`train.jsonl`, `val.jsonl`, `validation/<key>/passes.jsonl`) are
+appended one line per write. A reader tailing a growing file may see an
+incomplete last line; it skips it and reads it on its next pass.
 
 ## `meta.json`
 
@@ -45,6 +63,10 @@ artifact metadata changes.
 
 | Field | Meaning |
 |---|---|
+| `contract` | The run format: `{"kind": "euler_train_run", "version": "1.0"}`. Always first. |
+| `producer` | The euler-train release that last wrote the file: `{"name": "euler-train", "version": "2.17.0"}`. |
+| `launch` | The euler-view launch whose process created the run; absent outside euler-view. See [Lineage](#lineage). |
+| `experiment` | The euler-view experiment of that launch, `{"id": ...}`; absent when there is none. |
 | `run_id` | Stable generated identifier. |
 | `run_name` | Optional human-readable label. |
 | `status` | `running`, `completed`, `crashed` or `interrupted`. |
@@ -55,7 +77,7 @@ artifact metadata changes.
 | `slurm` | Selected SLURM allocation fields, or `null` outside a job. |
 | `datasets` | Optional split-to-dataset contract. |
 | `evaluations` | Optional named evaluation records. |
-| `modes` | Optional lifecycle records keyed by process mode. |
+| `modes` | Optional lifecycle records keyed by process mode; each names the `launch` of its process. |
 | `checkpoints` | Checkpoint records in registration order. |
 | `checkpoint_dir` | Optional external checkpoint directory. |
 | `architecture` | Relative ONNX architecture path when exported. |
@@ -67,10 +89,66 @@ artifact metadata changes.
 | `error`, `traceback` | Terminal failure details when applicable. |
 
 User fields passed with `meta={...}` are retained alongside managed fields.
-Consumers should therefore ignore unknown keys.
+Consumers should therefore ignore unknown keys. `meta=` cannot set
+`contract`, `producer`, `launch` or `experiment`.
 
 The complete machine-readable contract is
 [`meta-schema.json`](../meta-schema.json).
+
+### Lineage
+
+The run records where it comes from, so the graph dataset → launch → run →
+predictions → evaluation can be rebuilt from files alone:
+
+```json
+{
+  "contract": {"kind": "euler_train_run", "version": "1.0"},
+  "producer": {"name": "euler-train", "version": "2.17.0"},
+  "launch": {
+    "id": "08cf710c-98ea-474a-ad15-e07c1b1151e6",
+    "attempt": "4242.0.0",
+    "rank": 0,
+    "session_id": "a1b2c3",
+    "slurm_job_id": "4242",
+    "slurm_array_job_id": "4240",
+    "slurm_array_task_id": "2"
+  },
+  "experiment": {"id": "exp-17"},
+  "run_id": "2026-11-26_10-04-55_9f3e",
+  "datasets": {"train": {"modalities": {"rgb": {"path": "/data/vkitti2/rgb", "...": "..."}}}}
+}
+```
+
+| Field | From | Meaning |
+|---|---|---|
+| `launch.id` | `EULER_LAUNCH_ID` | The euler-view launch. Without it there is no `launch` block. |
+| `launch.attempt` | euler-connector | One run of the process: `<SLURM_JOB_ID>.<SLURM_STEP_ID>.<SLURM_RESTART_COUNT>` under SLURM, else `<host>.<pid>.<start>`. The same value as the `attempt` of the process's euler-connector records (progress). A requeued job that starts over creates a new run with a new attempt. |
+| `launch.rank` | euler-connector | Global rank of the process: 0, unless `EULER_TRAIN_ALL_RANKS=1`. |
+| `launch.session_id` | `EULER_SESSION_ID` | When set. (It also becomes `pipeline.attach_id` when no `pipeline=` is passed.) |
+| `launch.slurm_job_id` | `SLURM_JOB_ID` | When set. |
+| `launch.slurm_array_job_id`, `launch.slurm_array_task_id` | `SLURM_ARRAY_JOB_ID`, `SLURM_ARRAY_TASK_ID` | For an array task. |
+| `experiment.id` | `EULER_EXPERIMENT_ID` | When the launch belongs to an experiment. |
+
+`launch` and `experiment` describe the process that **created** the run; a
+resume never changes them. Each `modes.<mode>` entry carries the `launch` of
+the process that last entered that mode, so a run resumed by another launch
+(an evaluation, say) names it there. `contract` and `producer` are rewritten
+by every writer: a resumed run is in the format of the euler-train that
+resumed it.
+
+### Ranks
+
+`euler_train.init()` creates and writes a run only on the **global rank 0**.
+The rank is euler-connector's: `RANK` (torchrun, accelerate),
+`OMPI_COMM_WORLD_RANK`, `PMI_RANK`, then `SLURM_PROCID`, else 0. On any other
+rank `init()` returns an `InactiveRun`: it takes every call a `Run` takes,
+checks the arguments the same way and writes nothing (methods that return a
+path return `None`; `run_id` and `dir` are `None`). Workers started by
+`torch.multiprocessing.spawn` set no rank variable and must set `RANK` before
+`init()`, or each one creates a run.
+
+`EULER_TRAIN_ALL_RANKS=1` makes every rank create its own run, each with its
+`launch.rank`. `Run(...)` (instead of `init()`) always creates a run.
 
 ### Dataset entries
 
@@ -240,7 +318,8 @@ freeze` or `pip freeze`. Unavailable values remain `null`.
 
 ## Metric JSONL
 
-Every line in `train.jsonl` or `val.jsonl` is an independent JSON object:
+Every line in `train.jsonl` (`log(..., mode="train")`) or `val.jsonl`
+(`mode="val"`) is an independent JSON object:
 
 ```json
 {"step": 100, "epoch": 1, "wall_time": 1785854040.5, "elapsed_sec": 93.2, "loss": 0.42, "lr": 0.00003}
@@ -248,6 +327,13 @@ Every line in `train.jsonl` or `val.jsonl` is an independent JSON object:
 
 This makes metric writes append-only and allows standard streaming tools to
 read a file while training continues. Validation records omit `elapsed_sec`.
+
+`step`, `epoch`, `wall_time`, `elapsed_sec` and the GPU statistics
+(`gpu_util_pct`, `gpu_mem_util_pct`, `gpu_mem_used_gb`, `gpu_mem_total_gb`,
+or the same under `sys.train.` with a naming declaration) are written by
+euler-train: `log()` raises for a metric of one of these names
+(`euler_train.RESERVED_RECORD_KEYS`). Any mode but `train` and `val` raises
+too.
 
 Under training naming 2.0 every key of these records decomposes under a
 declared `<scope>.train` namespace and has a definition in `meta.json`
@@ -277,8 +363,20 @@ evaluation, or with another pass, using the contract's verdicts.
 
 ## Output manifests
 
-Each output snapshot describes its files in a colocated `manifest.json`. See
-[Saving model outputs](outputs.md#manifest) for its shape and format rules.
+Each output snapshot describes its files in a colocated `manifest.json`,
+format `{"kind": "euler_train_outputs", "version": "1.0"}` (its `contract`).
+See [Saving model outputs](outputs.md#manifest) for its shape and format rules.
+
+## Capability report
+
+euler-train describes what it writes in the `euler.capabilities` entry point
+`euler-train` (`euler_train.capabilities:capability_report`), a
+`run_format_report` 1.0: the run contract, the outputs manifest contract, the
+record modes and reserved keys, the stream event types and the capabilities
+they need, the validation-set schema version, the rank policy and the
+environment variables euler-train reads. `euler-suite report`
+(euler-dataset-contract) collects it; euler-view reads it per cluster
+environment.
 
 ## Sensitive information
 

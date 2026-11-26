@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "euler-train"
-version = "2.16.0"
+version = "2.17.0"
 description = "Lightweight file-based experiment logger for PyTorch"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -51,6 +51,11 @@ dev = ["pytest", "Pillow", "torch", "PyYAML", "ds-crawler>=2.3.0"]
 
 [project.scripts]
 "euler-train.stream.check" = "euler_train.stream_check_cli:main"
+
+# What euler-train writes (run format, outputs manifest, stream events), for
+# `euler-suite report` (euler-dataset-contract) and euler-view.
+[project.entry-points."euler.capabilities"]
+euler-train = "euler_train.capabilities:capability_report"
 
 [project.urls]
 Homepage = "https://github.com/d-rothen/euler-train"

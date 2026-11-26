@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -37,14 +39,37 @@ def read_json(path: Path) -> dict:
         return json.load(f)
 
 
-def write_json(path: Path, data: dict) -> None:
+def write_json(path: Path, data: Any) -> None:
+    """Replace *path* with *data* as JSON, atomically.
+
+    The document goes to a temporary file in the same directory, which then
+    replaces *path* (``os.replace``). A reader (euler-view reads ``meta.json``
+    over SSH while the run rewrites it) sees the previous document or the new
+    one, never half of one, also on NFS, Lustre and GPFS. A document that
+    cannot be serialized raises before anything is replaced.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2, default=_json_default)
-        f.write("\n")
+    text = json.dumps(data, indent=2, default=_json_default) + "\n"
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def append_jsonl(path: Path, record: dict) -> None:
+    """Append one record as one line (a single write).
+
+    A reader that tails the file while it grows may see an incomplete last
+    line; it skips it and reads it on its next pass.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
         f.write(json.dumps(record, default=_json_default) + "\n")

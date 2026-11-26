@@ -23,14 +23,18 @@ euler_train.init(
     pipeline=None,
     modality_roles=None,
     strict_naming=False,
-) -> Run
+) -> Run | InactiveRun
 ```
+
+On the global rank 0 (and in a single process) `init()` returns a `Run`. On
+every other rank of a multi-process job it returns an `InactiveRun`, which
+writes nothing; see [Several processes](#several-processes).
 
 | Parameter | Purpose |
 |---|---|
 | `dir` | Project/output directory. A fresh run is created below `<dir>/runs/<run_id>`. An existing run directory containing `meta.json` is resumed directly. |
 | `config` | Hyperparameters as a mapping, JSON/YAML path, `argparse.Namespace`, dataclass or object with `__dict__`. YAML files require the `[yaml]` extra. |
-| `meta` | Additional top-level fields for `meta.json`, such as `description` or `tags`. |
+| `meta` | Additional top-level fields for `meta.json`, such as `description` or `tags`. It cannot set `contract`, `producer`, `launch` or `experiment`, which euler-train writes. |
 | `output_formats` | Per-output or per-slot `png`, `npy` or `npz` overrides. |
 | `output_visualization` | Per-output or per-slot float-to-PNG rendering policies. |
 | `run_id` | ID of an existing run below `<dir>/runs/` to resume. |
@@ -58,6 +62,8 @@ run.run_name     # optional human-readable label
 run.project_dir  # directory containing runs/
 run.dir          # this run's concrete directory
 run.config       # normalized configuration mapping
+run.rank         # global rank of this process
+run.active       # True for a Run, False for an InactiveRun
 ```
 
 ## Log metrics
@@ -84,8 +90,13 @@ run.log(
 )
 ```
 
-Training records are appended to `train.jsonl`; all validation records are
-appended to `val.jsonl`. With the `[gpu]` extra installed, GPU utilization and
+Training records (`mode="train"`) are appended to `train.jsonl`, validation
+records (`mode="val"`) to `val.jsonl`. Any other mode raises `ValueError`:
+passes of a validation set go to [`log_validation()`](#validation-sets), and
+`init(mode=...)` labels a process. A metric named like a key euler-train
+writes itself (`step`, `epoch`, `wall_time`, `elapsed_sec`, the GPU
+statistics; `euler_train.RESERVED_RECORD_KEYS`) raises `ValueError` too: pass
+`step=`/`epoch=` as arguments and rename other metrics. With the `[gpu]` extra installed, GPU utilization and
 memory values are sampled every 100 steps by default. If `metric_naming` is
 configured, these automatic metrics use the `sys.train.*` namespace.
 
@@ -368,6 +379,44 @@ run = euler_train.init(
 Only `attach_id` is required; additional JSON-compatible fields are preserved.
 When no explicit mapping is supplied, `$EULER_SESSION_ID` becomes the
 `attach_id` automatically.
+
+Inside an euler-view launch the run also records the launch itself
+(`meta.json["launch"]`: `EULER_LAUNCH_ID`, the process's attempt and rank, the
+session and SLURM ids) and its experiment (`meta.json["experiment"]`, from
+`EULER_EXPERIMENT_ID`), without any argument. See
+[Lineage](run-format.md#lineage).
+
+## Several processes
+
+A multi-process job (`torchrun`, `srun` with several tasks, MPI) runs the same
+script on every rank, and every rank calls `init()`. Only the global rank 0
+creates and writes the run, the same process that reports progress to
+euler-view through euler-connector. The rank comes from `RANK`,
+`OMPI_COMM_WORLD_RANK`, `PMI_RANK`, then `SLURM_PROCID`, else 0.
+
+Every other rank gets an `InactiveRun`. It accepts every `Run` call and writes
+nothing, so the script needs no `if rank == 0:` around its logging:
+
+```python
+run = euler_train.init(dir="experiments/dehazing", config=config)
+for step, batch in enumerate(loader):
+    loss = train_step(model, batch)
+    run.log({"loss": loss.item()}, step=step, epoch=epoch)   # rank 0 writes
+run.save_checkpoint(model, epoch=epoch, step=step)          # None elsewhere
+run.finish()
+```
+
+An `InactiveRun` checks arguments as a `Run` does (a wrong `mode`, a reserved
+key), so a mistake fails on every rank instead of on rank 0 while the others
+wait for it. Methods that return a path return `None`; `run_id`, `dir`,
+`project_dir` and `checkpoint_dir` are `None`; `config` is the normalized
+configuration.
+
+- Workers started by `torch.multiprocessing.spawn` set no rank variable: set
+  `os.environ["RANK"]` in each before `init()`, or every one creates a run.
+- `EULER_TRAIN_ALL_RANKS=1` makes every rank create its own run (each records
+  its rank in `meta.json["launch"]["rank"]`).
+- `Run(...)` instead of `init()` always creates a run.
 
 ## Lifecycle
 
